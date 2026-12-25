@@ -13,6 +13,8 @@ $CC $flags -ffunction-sections -fdata-sections -Wl,--gc-sections -I"$root/RPI" -
 "$build/server"
 "$build/sfo"
 "$build/pkg"
+$CC $flags -iquote "$root/RPI" "$root/ci/test-local-packages.c" "$root/RPI/local_packages.c" -o "$build/local-packages"
+"$build/local-packages"
 $CC $flags -ffunction-sections -fdata-sections -Wl,--gc-sections -I"$root/RPI" -I"$root/ci/stubs" "$root/ci/test-installer.c" -o "$build/installer"
 "$build/installer"
 $CC $flags -pthread -I"$root/RPI" "$root/ci/test-tv.c" "$root/RPI/tv_state.c" "$root/RPI/tv_render.c" -o "$build/tv"

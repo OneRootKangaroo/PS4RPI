@@ -13,3 +13,7 @@ struct console_share {
 
 /* A null share uses the console's default paths. */
 bool console_share_handle(sb_Event *event, const struct console_share *share, int *result);
+
+/* Send an already validated package descriptor with the same HEAD/Range support
+   used by the installed-package sharing routes. Takes ownership of fd. */
+int console_share_send_fd(sb_Stream *stream, int fd, const char *filename, bool head);

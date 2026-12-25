@@ -237,7 +237,7 @@ static bool file_range(const char *range, uintmax_t size, uintmax_t *first, uint
     return true;
 }
 
-static int send_package(sb_Stream *stream, int fd, const char *filename, bool head)
+int console_share_send_fd(sb_Stream *stream, int fd, const char *filename, bool head)
 {
     off_t size = lseek(fd, 0, SEEK_END);
     struct stat statbuf;
@@ -339,7 +339,7 @@ static int serve_packages(sb_Event *event, const struct console_share *share)
             snprintf(filename, sizeof(filename), "%s.%s", wanted, name);
         else
             snprintf(filename, sizeof(filename), "%s.pkg", wanted);
-        return send_package(stream, fd, filename, head);
+        return console_share_send_fd(stream, fd, filename, head);
     }
 
     DIR *apps = open_root(share->root);

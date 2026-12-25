@@ -11,6 +11,7 @@
 #include "tv.h"
 #include "net.h"
 #include "installer.h"
+#include "local_packages.h"
 #include "pkg.h"
 #include "sfo.h"
 #include "http.h"
@@ -33,6 +34,7 @@
 enum {
 	METHOD_GET = 1 << 0,
 	METHOD_POST = 1 << 1,
+	METHOD_HEAD = 1 << 2,
 };
 
 typedef bool handler_cb(sb_Stream* s, const char* method, const char* path, char* in_data, size_t in_size);
@@ -78,6 +80,8 @@ static bool s_temp_files_cleaned = false;
 static int event_handler(sb_Event* e);
 
 static bool handle_api_install(sb_Stream* s, const char* method, const char* path, char* in_data, size_t in_size);
+static bool handle_api_local_packages(sb_Stream* s, const char* method, const char* path, char* in_data, size_t in_size);
+static bool handle_local_file(sb_Stream* s, const char* method, const char* path, char* in_data, size_t in_size);
 static bool handle_api_uninstall(sb_Stream* s, const char* method, const char* path, char* in_data, size_t in_size);
 static bool handle_api_is_exists(sb_Stream* s, const char* method, const char* path, char* in_data, size_t in_size);
 static bool handle_api_task_action(sb_Stream* s, const char* method, const char* path, char* in_data, size_t in_size);
@@ -98,7 +102,9 @@ static void cleanup_temp_files(void);
 
 static const struct handler_desc s_handlers[] = {
 	{ "/static/",              &handle_static,                METHOD_GET,               true },
+	{ "/local/",               &handle_local_file,            METHOD_GET | METHOD_HEAD, true },
 	{ "/api/install",          &handle_api_install,           METHOD_GET | METHOD_POST, false },
+	{ "/api/local_packages",   &handle_api_local_packages,    METHOD_GET,               false },
 	{ "/api/uninstall_game",   &handle_api_uninstall,         METHOD_GET | METHOD_POST, false },
 	{ "/api/uninstall_ac",     &handle_api_uninstall,         METHOD_GET | METHOD_POST, false },
 	{ "/api/uninstall_patch",  &handle_api_uninstall,         METHOD_GET | METHOD_POST, false },
@@ -400,6 +406,100 @@ static bool request_bool_opt(struct request* req, const char* name, bool* out) {
 	return true;
 }
 
+static bool write_json_string(sb_Stream* s, const char* value) {
+	const unsigned char* p;
+
+	if (sb_writef(s, "\"") != SB_ESUCCESS) {
+		return false;
+	}
+	for (p = (const unsigned char*)value; *p; ++p) {
+		const char* escape = NULL;
+		char unicode[7];
+		switch (*p) {
+			case '"': escape = "\\\""; break;
+			case '\\': escape = "\\\\"; break;
+			case '\b': escape = "\\b"; break;
+			case '\f': escape = "\\f"; break;
+			case '\n': escape = "\\n"; break;
+			case '\r': escape = "\\r"; break;
+			case '\t': escape = "\\t"; break;
+			default: break;
+		}
+		if (!escape && *p < 0x20) {
+			snprintf(unicode, sizeof(unicode), "\\u%04x", *p);
+			escape = unicode;
+		}
+		if (escape) {
+			if (sb_writef(s, "%s", escape) != SB_ESUCCESS) {
+				return false;
+			}
+		} else if (sb_writef(s, "%c", *p) != SB_ESUCCESS) {
+			return false;
+		}
+	}
+	return sb_writef(s, "\"") == SB_ESUCCESS;
+}
+
+struct local_list_context {
+	sb_Stream* stream;
+	size_t count;
+};
+
+static bool write_local_package(const struct local_package_info* info, void* opaque) {
+	struct local_list_context* context = opaque;
+	sb_Stream* s = context->stream;
+
+	if ((context->count && sb_writef(s, ",") != SB_ESUCCESS) ||
+		sb_writef(s, "{\"name\":") != SB_ESUCCESS ||
+		!write_json_string(s, info->name) ||
+		sb_writef(s, ",\"path\":") != SB_ESUCCESS ||
+		!write_json_string(s, info->path) ||
+		sb_writef(s, ",\"size\":%" PRIu64 "}", info->size) != SB_ESUCCESS) {
+		return false;
+	}
+	++context->count;
+	return true;
+}
+
+static bool handle_api_local_packages(sb_Stream* s, const char* method, const char* path, char* in_data, size_t in_size) {
+	static const char* const roots[] = { "/mnt/usb0", "/mnt/usb1" };
+	struct local_list_context context;
+	bool truncated = false;
+
+	UNUSED(method);
+	UNUSED(path);
+	UNUSED(in_data);
+	UNUSED(in_size);
+	memset(&context, 0, sizeof(context));
+	context.stream = s;
+
+	kick_result_header_json(s);
+	if (sb_writef(s, "{\"status\":\"success\",\"packages\":[") != SB_ESUCCESS) {
+		return false;
+	}
+	if (!local_packages_scan(roots, ARRAY_SIZE(roots), write_local_package, &context, &truncated)) {
+		return false;
+	}
+	return sb_writef(s, "],\"truncated\":%s}\n", truncated ? "true" : "false") == SB_ESUCCESS;
+}
+
+static bool handle_local_file(sb_Stream* s, const char* method, const char* path, char* in_data, size_t in_size) {
+	const char* local_path = path + strlen("/local");
+	const char* filename;
+	int fd;
+
+	UNUSED(in_data);
+	UNUSED(in_size);
+	fd = local_package_open(local_path);
+	if (fd < 0) {
+		kick_error(s, 404, "Not found", "USB package not found or path is not allowed");
+		return false;
+	}
+	filename = strrchr(local_path, '/');
+	filename = filename ? filename + 1 : local_path;
+	return console_share_send_fd(s, fd, filename, strcasecmp(method, "HEAD") == 0) == SB_RES_OK;
+}
+
 /*
  * Install.
  */
@@ -632,6 +732,82 @@ err:
 	return false;
 }
 
+/* "local": expose one validated USB package through this server, then use the
+   normal BGFT prerequisites and progress flow. Multiple independent packages
+   must be submitted as separate tasks; an array here means package pieces. */
+static bool handle_api_install_local(sb_Stream* s, struct request* req, int ssl_verify) {
+	const json_t* field;
+	const json_t* package;
+	const char* local_path;
+	char* encoded_path = NULL;
+	char local_url[LOCAL_PACKAGE_PATH_MAX * 3 + 64];
+	char** piece_urls = NULL;
+	bool connected;
+	int length;
+	int fd;
+	bool status;
+
+	field = request_field(req, "packages", JSON_ARRAY);
+	if (!field) {
+		return false;
+	}
+	package = json_getChild(field);
+	if (!package) {
+		kick_error(s, 400, "Bad request", "No USB package selected");
+		return false;
+	}
+	if (json_getSibling(package)) {
+		kick_error(s, 400, "Bad request", "Install independent USB packages one at a time");
+		return false;
+	}
+	if (json_getType(package) != JSON_TEXT) {
+		kick_error(s, 400, "Bad request", "USB package path must be a string");
+		return false;
+	}
+	local_path = json_getValue(package);
+	fd = local_package_open(local_path);
+	if (fd < 0) {
+		kick_error(s, 404, "Not found", "USB package not found or path is not allowed");
+		return false;
+	}
+	close(fd);
+
+	encoded_path = url_encode(local_path);
+	if (!encoded_path) {
+		THROW_ERROR("No memory.");
+	}
+	pthread_mutex_lock(&s_address_mutex);
+	connected = s_ip_address[0] != '\0';
+	length = snprintf(local_url, sizeof(local_url), "http://%s:%d/local%s", s_ip_address, s_port, encoded_path);
+	pthread_mutex_unlock(&s_address_mutex);
+	if (!connected) {
+		kick_error(s, 503, "Service unavailable", "Network disconnected. Reconnect and retry the install.");
+		goto err;
+	}
+	if (length < 0 || (size_t)length >= sizeof(local_url)) {
+		kick_error(s, 400, "Bad request", "USB package URL is too long");
+		goto err;
+	}
+
+	piece_urls = (char**)calloc(1, sizeof(*piece_urls));
+	if (!piece_urls) {
+		THROW_ERROR("No memory.");
+	}
+	piece_urls[0] = strdup(local_url);
+	if (!piece_urls[0]) {
+		THROW_ERROR("No memory.");
+	}
+	status = install_pieces(s, piece_urls, 1, ssl_verify);
+	free_piece_urls(piece_urls, 1);
+	free(encoded_path);
+	return status;
+
+err:
+	free_piece_urls(piece_urls, piece_urls ? 1 : 0);
+	free(encoded_path);
+	return false;
+}
+
 /* "ref_pkg_url": the piece URLs come from a reference JSON we fetch. */
 static bool handle_api_install_ref_pkg_url(sb_Stream* s, struct request* req, int ssl_verify) {
 	const char* url_val;
@@ -705,6 +881,9 @@ static bool handle_api_install(sb_Stream* s, const char* method, const char* pat
 
 	if (strcasecmp(type, "direct") == 0) {
 		return handle_api_install_direct(s, &req, ssl_verify);
+	}
+	if (strcasecmp(type, "local") == 0) {
+		return handle_api_install_local(s, &req, ssl_verify);
 	}
 	if (strcasecmp(type, "ref_pkg_url") == 0) {
 		return handle_api_install_ref_pkg_url(s, &req, ssl_verify);
@@ -1229,6 +1408,8 @@ static int event_handler(sb_Event* e) {
 		wanted = METHOD_GET;
 	} else if (strcasecmp(method, "POST") == 0) {
 		wanted = METHOD_POST;
+	} else if (strcasecmp(method, "HEAD") == 0) {
+		wanted = METHOD_HEAD;
 	} else {
 		kick_error(st, 400, "Bad request", "Unsupported method");
 		return SB_RES_OK;
